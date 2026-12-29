@@ -7,7 +7,8 @@ It gives you one ibuffer-style list of every ghostel terminal,
 in this Emacs and in the Emacs daemons on your other machines, with the status
 each program reports, and commands that start an agent (Claude Code, Codex,
 opencode, anything with a command line) in a new terminal with an optional
-prompt.
+prompt.  An agent it starts can start [child agents](#child-agents) of its
+own, then read what they print and steer them.
 
 ```
  Status v            Host           Title                          Directory                    Message
@@ -63,6 +64,7 @@ For other package managers: the repository holds one package,
 | `M-x ghostel-agents-list` | Show the dashboard |
 | `M-x ghostel-agents-start` | Start an agent in a new terminal: asks for the agent, a prompt (empty for none) and the directory |
 | `M-x ghostel-agents-start-remote` | Start an agent on another machine: asks for the host as well |
+| `M-x ghostel-agents-start-child` | In the dashboard: start an agent as a child of the one on the line |
 
 In the dashboard:
 
@@ -75,6 +77,7 @@ In the dashboard:
 | `f` | Show only one status or one host |
 | `a` | Start an agent here |
 | `A` | Start an agent on another machine |
+| `c` | Start an agent as a [child](#child-agents) of the one on the line |
 | `k` | Kill the terminal on the line, after asking |
 | `q` | Quit |
 
@@ -141,6 +144,129 @@ at `-` or lag behind, add it as above, or for all agents:
 (setq ghostel-agents-environment '("CLAUDE_CODE_DISABLE_AGENT_VIEW=1"))
 ```
 
+## Child agents
+
+Every terminal that ghostel-agents starts has the shell command
+`ghostel-agents` on its `PATH`.  The agent in it runs that command to start
+agents of its own, its children, and to follow what they do:
+
+```
+$ ghostel-agents spawn claude "Find out why the checkout test is flaky"
+3f9c02a7
+$ ghostel-agents spawn --dir ../api codex "Bump the client to v3"
+b81e44d0
+$ ghostel-agents wait
+[
+  {
+    "id": "3f9c02a7",
+    "parent": "5d0a17c2",
+    "agent": "claude",
+    "state": "blocked",
+    "kind": "question",
+    "live": true,
+    "title": "Flaky checkout test",
+    "message": "Retry the request or mock the clock?",
+    "directory": "~/src/web"
+  },
+  ...
+]
+$ ghostel-agents read --lines 40 3f9c02a7
+$ ghostel-agents send 3f9c02a7 "Mock the clock."
+```
+
+| Command | |
+|---|---|
+| `spawn [--dir DIR] AGENT [PROMPT]` | Start a child in the background and print its id.  `AGENT` is a name in `ghostel-agents-alist`; `DIR` defaults to the directory the command runs in |
+| `list [ID...]` | The children and what they report, as JSON |
+| `wait [--timeout SECONDS] [ID...]` | Return once no child is working, with what `list` prints.  Status 124 when the time is up |
+| `read [--lines N] ID` | Print the end of a child's terminal, scrollback included (`ghostel-agents-read-lines`, 200) |
+| `send [--no-enter] ID TEXT` | Type `TEXT` to a child and press Enter |
+| `key ID KEY...` | Press keys in a child: `enter` `escape` `tab` `backspace` `up` `down` `left` `right` `ctrl-c` |
+| `kill ID...` | End children and what they started |
+| `help` | All of this, and the names of the agents |
+
+Without an id, `list` and `wait` take every child.  A child's `state` is what
+its program reports (`working`, `done`, `idle`, `blocked`, `error`), `null`
+when it reports nothing, or `exited`.
+
+The agent has to be told that the command is there.  A line in the file it
+reads on its own, `CLAUDE.md` or `AGENTS.md`, or in the prompt, does it:
+
+```
+You can hand work to other agents with the shell command `ghostel-agents`
+(see `ghostel-agents help`).  Start one per independent task, `wait` for
+them, `read` what they did, and `kill` them when you are done.
+```
+
+The dashboard lists children under the agent that started them, and the
+family is sorted by its most urgent member, so a child that waits for you
+brings its parent up with it:
+
+```
+ Status v            Host           Title                          Directory
+ working             local          Release 2.4                    ~/src/web
+ blocked:permission  local          └ Flaky checkout test          ~/src/web
+ working             local          └ *codex: api*                 ~/src/api
+ idle                local          Terraform review               ~/src/infra
+```
+
+`c` on a row starts a child of that agent yourself: in the background, in the
+parent's directory, and in the parent's Emacs when the row is of another
+machine.  The parent finds it with `ghostel-agents list` like the ones it
+started.
+
+### Limits
+
+| Option | |
+|---|---|
+| `ghostel-agents-max-depth` | Generations of children agents may start.  1 (default): your agents start children, and those start none.  0: no agent starts another |
+| `ghostel-agents-max-children` | Live children one agent may have at a time (5) |
+| `ghostel-agents-steer-blocked` | What a blocked child may be waiting for and still hear from its parent.  Default `(question)` |
+| `ghostel-agents-wait-grace` | Seconds a child may take to report work after it was told something (30).  `wait` takes it for busy that long, and a program that never reports its status counts as finished afterwards |
+
+An agent reaches only its own descendants: not its parent, not its siblings,
+not your other terminals.  And `send` and `key` are refused while the child is
+blocked on anything but a question: a permission or a login it asks for is
+yours to give, in its terminal.  Add `permission` to
+`ghostel-agents-steer-blocked` if you want agents to answer those for their
+children.
+
+These are guard rails against an agent that means well, not a sandbox.  The
+command talks to Emacs through `emacsclient`, and a program that can run
+`emacsclient` as you can evaluate anything in your Emacs, with or without this
+package.
+
+### What it needs
+
+- The Emacs that hosts the terminal runs a server on a local socket: it is a
+  daemon, or `(server-start)` is in your init file.
+- `emacsclient`, `base64`, `mktemp` and `sed` on that machine.  The
+  `emacsclient` next to the running Emacs is used when there is one.
+- A terminal whose shell is on that machine.  Agents started through TRAMP
+  get no `ghostel-agents` command, since their shell cannot reach the socket.
+
+The command is a shell script that Emacs writes to
+`ghostel-agents-cli-directory` (`~/.emacs.d/ghostel-agents/`), in `bin/`.  For
+each call it runs
+
+```
+emacsclient -s SOCKET -e '(progn (require (quote ghostel-agents)) (ghostel-agents--cli "BASE64" ...))'
+```
+
+with its arguments as base64, and prints the answer that Emacs writes to a
+temporary file.  The terminal's environment tells it which terminal it is in
+(`GHOSTEL_AGENTS_ID`) and where the Emacs is (`GHOSTEL_AGENTS_SOCKET`,
+`GHOSTEL_AGENTS_EMACSCLIENT`).
+
+- **`ghostel-agents: command not found`**: the startup files of your shell
+  replace `PATH` instead of adding to it.  Put the `bin` directory above on it
+  there.
+- **`the Emacs of this terminal does not answer`**: no server is running in
+  it; see above.
+- **`wait` returns while a child still works**: its program does not report
+  its status, see [Claude Code and OSC 7501](#claude-code-and-osc-7501).
+  `read` shows what it is doing.
+
 ## Other machines
 
 There are two ways to run an agent on another machine.  Choose with
@@ -167,6 +293,10 @@ The dashboard then lists the terminals of those daemons next to your own, and
 `A` (`ghostel-agents-start-remote`) starts an agent there.  The agent's entry
 in *this* Emacs's `ghostel-agents-alist` is sent along, so the other machines
 need no configuration of their own.
+
+[Children](#child-agents) of an agent there live in that daemon too.  What
+they may start comes from its own `ghostel-agents-alist` and its own limits,
+and it has to have a ghostel-agents that knows about children.
 
 `RET` on a remote row attaches: it opens a ghostel terminal here that runs
 `ssh -t HOST emacsclient -t` with the agent's buffer selected.  Kill that
@@ -242,7 +372,8 @@ The request and the answer are base64 of a printed Lisp list, so they pass
 through any login shell and any locale unchanged.  The daemon reads the
 request as data and answers two operations: `dump`
 (`ghostel-agents--dump-statuses`) and `start`
-(`ghostel-agents--remote-start`).  To see what a daemon would report, run on
+(`ghostel-agents--remote-start`, which also takes the parent of a child that
+you start with `c`).  To see what a daemon would report, run on
 that machine:
 
 ```
@@ -257,7 +388,8 @@ whether it needs a terminal of its own.
 ## Out of scope
 
 - Keeping agents alive across a restart of the Emacs daemon they run in.
-- Orchestration between agents.
+- Deciding what agents do with one another.  ghostel-agents starts children,
+  lists them and passes text along; the plan is the agent's.
 - An IDE bridge; use one that works with ghostel buffers.
 
 ## Development
@@ -271,7 +403,8 @@ make test-quick   # only the tests that start no terminal
 
 The Makefile expects ghostel and compat where straight.el builds them; see its
 first lines for other setups.  `make test` starts real ghostel terminals, a
-throwaway Emacs daemon reached through a stand-in for ssh, and a TRAMP
+throwaway Emacs daemon reached through a stand-in for ssh, a server in the
+test Emacs for a stand-in agent to start a child through, and a TRAMP
 connection to this machine, so nothing leaves it.
 
 ## License

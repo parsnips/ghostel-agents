@@ -333,6 +333,13 @@ has the agent \"fake\", whose environment names the file
       (should (equal "~" (plist-get record :directory)))
       (should (eq t (plist-get record :live)))
       (should-not (plist-get record :host))
+      ;; Who started it, when ghostel-agents did.
+      (should-not (plist-get record :id))
+      (with-current-buffer local
+        (setq ghostel-agents-id "c" ghostel-agents-parent "p"))
+      (setq record (ghostel-agents--buffer-record local))
+      (should (equal '("c" "p") (list (plist-get record :id)
+                                      (plist-get record :parent))))
       ;; Plain data: it has to print and read back unchanged.
       (should (equal record (ghostel-agents--decode
                              (ghostel-agents--encode record))))
@@ -571,11 +578,14 @@ has the agent \"fake\", whose environment names the file
   (should-not (ghostel-agents--received-records '(1 . 2)))
   (let ((records (ghostel-agents--received-records
                   '((:buffer "*a*" :state done :buf "smuggled"
+                     :id "c" :parent "p"
                      :placeholder pending :daemon "elsewhere")
                     "junk" (:state idle) (:buffer 7) (odd)))))
     (should (= 1 (length records)))
     (should (equal "*a*" (plist-get (car records) :buffer)))
     (should (eq 'done (plist-get (car records) :state)))
+    (should (equal "c" (plist-get (car records) :id)))
+    (should (equal "p" (plist-get (car records) :parent)))
     (dolist (key '(:buf :placeholder :daemon))
       (should-not (plist-member (car records) key)))))
 
@@ -905,6 +915,575 @@ ANSWERS is a list of strings, one for each question BODY asks."
             (call-process-shell-command
              (concat emacsclient " -e '(kill-emacs)'") nil nil))
           (when (process-live-p daemon) (delete-process daemon)))))))
+
+;;; Children
+
+(defun ghostel-agents-test--agent (name id &optional parent status)
+  "Return a live stand-in terminal NAME that has the id ID.
+PARENT is the id of the terminal whose agent started it and STATUS
+its `ghostel-program-status'."
+  (let ((buffer (ghostel-agents-test--terminal name status nil t)))
+    (with-current-buffer buffer
+      (setq ghostel-agents-agent "fake"
+            ghostel-agents-id id
+            ghostel-agents-parent parent
+            ghostel-agents--depth (if parent 1 0)))
+    buffer))
+
+(defun ghostel-agents-test--base64 (text)
+  "Return TEXT as the shell command hands a word to Emacs."
+  (base64-encode-string (encode-coding-string text 'utf-8) t))
+
+(defun ghostel-agents-test--file (file)
+  "Return the text of FILE."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (buffer-string)))
+
+(ert-deftest ghostel-agents-test-list-children ()
+  "Children are listed under the agent that started them."
+  (ghostel-agents-test--with-clean-state
+    (let ((ghostel-agents-remote-hosts '("box"))
+          (ghostel-agents-skip-local-host nil)
+          (ghostel-agents-remote-cache-seconds 3600)
+          (other (ghostel-agents-test--agent
+                  "*t-other*" "o" nil '(("" :state working))))
+          (parent (ghostel-agents-test--agent
+                   "*t-parent*" "p" nil '(("" :state idle))))
+          (asking (ghostel-agents-test--agent
+                   "*t-asking*" "a" "p"
+                   '(("" :state blocked :kind permission))))
+          (busy (ghostel-agents-test--agent
+                 "*t-busy*" "b" "p" '(("" :state working))))
+          (grand (ghostel-agents-test--agent
+                  "*t-grand*" "g" "b" '(("" :state done))))
+          (orphan (ghostel-agents-test--agent
+                   "*t-orphan*" "x" "gone" '(("" :state idle)))))
+      ;; Another Emacs uses the same ids for terminals of its own.
+      (puthash "box" (list :time (float-time)
+                           :records '((:buffer "*r-child*" :state idle :live t
+                                       :id "c" :parent "p")
+                                      (:buffer "*r-parent*" :state idle :live t
+                                       :id "p")))
+               ghostel-agents--remote)
+      (cl-letf (((symbol-function 'ghostel-agents--query-host)
+                 (lambda (_host) nil)))
+        (ghostel-agents-list))
+      (let ((rows (ghostel-agents-test--rows)))
+        ;; The child that needs you brings its family to the top.
+        (should (equal (list parent asking busy grand other orphan
+                             '("box" . "*r-parent*") '("box" . "*r-child*"))
+                       (mapcar #'car rows)))
+        (should (equal '("*t-parent*" "└ *t-asking*" "└ *t-busy*"
+                         "  └ *t-grand*" "*t-other*" "*t-orphan*"
+                         "*r-parent*" "└ *r-child*")
+                       (mapcar (lambda (row) (nth 3 row)) rows)))
+        ;; Each row still shows the status of its own agent.
+        (should (equal "idle" (cadr (assq parent rows)))))
+      (with-current-buffer ghostel-agents-buffer-name
+        ;; Narrowed, a child whose parent is hidden stands by itself.
+        (ghostel-agents-filter '(status . working))
+        (should (equal '("*t-busy*" "*t-other*")
+                       (mapcar (lambda (row) (nth 3 row))
+                               (ghostel-agents-test--rows))))
+        ;; Sorted by title, the indentation does not count.
+        (ghostel-agents-filter nil)
+        (setq tabulated-list-sort-key (cons "Title" nil))
+        (ghostel-agents--print)
+        (should (equal '("└ *r-child*" "*r-parent*" "└ *t-asking*"
+                         "└ *t-busy*" "  └ *t-grand*" "*t-orphan*"
+                         "*t-other*" "*t-parent*")
+                       (mapcar (lambda (row) (nth 3 row))
+                               (ghostel-agents-test--rows))))))))
+
+(ert-deftest ghostel-agents-test-start-child ()
+  "\\[ghostel-agents-start-child] starts an agent under the one on the line."
+  (ghostel-agents-test--with-clean-state
+    (let ((ghostel-agents-remote-hosts '("box"))
+          (ghostel-agents-skip-local-host nil)
+          (ghostel-agents-remote-cache-seconds 3600)
+          (ghostel-agents-alist '(("fake" :command "fake --flag")))
+          (parent (ghostel-agents-test--agent "*t-parent*" "p"))
+          (plain (ghostel-agents-test--terminal "*t-plain*" nil nil t))
+          launched asked)
+      (with-current-buffer parent
+        (setq default-directory "/srv/app/"))
+      (puthash "box" (list :time (float-time)
+                           :records '((:buffer "*r-parent*" :state idle :live t
+                                       :id "r" :directory "~/work")
+                                      (:buffer "*r-shell*" :live t)))
+               ghostel-agents--remote)
+      (cl-letf (((symbol-function 'ghostel-agents--query-host)
+                 (lambda (_host) nil))
+                ((symbol-function 'ghostel-agents--launch)
+                 (lambda (&rest arguments)
+                   (setq launched arguments)
+                   (ghostel-agents-test--agent "*t-child*" "c" "p")))
+                ((symbol-function 'ghostel-agents--remote-request)
+                 (lambda (host request _callback)
+                   (setq asked (list host request)))))
+        (with-current-buffer (ghostel-agents-list)
+          ;; Here: in the directory of the parent, in the background.
+          (ghostel-agents--goto-place (list parent 1 0))
+          (ghostel-agents-test--with-answers '("fake" "look into it")
+            (call-interactively #'ghostel-agents-start-child))
+          (should (equal '("fake" "look into it" "/srv/app/" nil nil "p")
+                         launched))
+          (should (equal '("*t-parent*" "└ *t-child*")
+                         (seq-take (member "*t-parent*"
+                                           (mapcar (lambda (row) (nth 3 row))
+                                                   (ghostel-agents-test--rows)))
+                                   2)))
+          ;; On another machine its daemon is asked, and told the parent.
+          (ghostel-agents--goto-place (list '("box" . "*r-parent*") 1 0))
+          (ghostel-agents-start-child "fake" "look there")
+          (should (equal '("box" (start "fake" "look there" "~/work"
+                                        (:command "fake --flag") "r"))
+                         asked))
+          ;; A terminal that ghostel-agents did not start is no parent.
+          (dolist (place (list plain '("box" . "*r-shell*")))
+            (ghostel-agents--goto-place (list place 1 0))
+            (should-error (call-interactively #'ghostel-agents-start-child)
+                          :type 'user-error)))
+        ;; The daemon hands the parent on to the terminal it starts.
+        (setq launched nil)
+        (should (equal '(:ok "*t-child*<2>")
+                       (ghostel-agents--parse-reply
+                        0 (ghostel-agents--serve
+                           (ghostel-agents--encode
+                            '(1 start "fake" "go" "~/work" nil "r"))))))
+        (should (equal '("fake" "go" "~/work" nil nil "r") launched))))))
+
+(ert-deftest ghostel-agents-test-cli-options ()
+  "The options a command starts with are told from its other words."
+  (should (equal '((("--dir" . "/tmp")) "claude" "--not" "an option")
+                 (ghostel-agents--cli-options
+                  '("--dir" "/tmp" "claude" "--not" "an option")
+                  '("--dir") nil)))
+  (should (equal '((("--no-enter" . t)) "--lines")
+                 (ghostel-agents--cli-options
+                  '("--no-enter" "--" "--lines") nil '("--no-enter"))))
+  (should (equal '(nil) (ghostel-agents--cli-options nil '("--dir") nil)))
+  (should-error (ghostel-agents--cli-options '("--dir") '("--dir") nil))
+  (should-error (ghostel-agents--cli-options '("--what") '("--dir") nil)))
+
+(ert-deftest ghostel-agents-test-cli-spawn ()
+  "An agent starts children within the limits set for it."
+  (ghostel-agents-test--with-clean-state
+    (let* ((ghostel-agents-alist '(("fake" :command "fake") ("bare")))
+           (ghostel-agents-max-depth 1)
+           (ghostel-agents-max-children 2)
+           (directory (file-name-as-directory
+                       (make-temp-file "ghostel-agents-test-" t)))
+           (out (expand-file-name "out" directory))
+           (parent (ghostel-agents-test--agent "*t-parent*" "p"))
+           (launched nil)
+           (count 0)
+           (ask (lambda (&rest words)
+                  (apply #'ghostel-agents--cli
+                         (mapcar #'ghostel-agents-test--base64
+                                 (append (list out "p" directory) words)))
+                  (ghostel-agents-test--file out))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'ghostel-agents--launch)
+                     (lambda (&rest arguments)
+                       (push arguments launched)
+                       (ghostel-agents-test--agent
+                        "*t-child*" (format "c%d" (cl-incf count)) "p"))))
+            (make-directory (expand-file-name "sub" directory))
+            ;; The answer is the status, then the child's id.
+            (should (equal "0\nc1\n"
+                           (funcall ask "spawn" "--dir" "sub" "fake"
+                                    "fix \"it\"" "now ✓")))
+            ;; The words after the agent are the prompt; the directory
+            ;; counts from where the command ran; the caller is the parent.
+            (should (equal (list "fake" "fix \"it\" now ✓"
+                                 (expand-file-name "sub/" directory)
+                                 nil nil "p")
+                           (car launched)))
+            (should (string-prefix-p "1\nghostel-agents: No agent is called"
+                                     (funcall ask "spawn" "rm -rf /")))
+            (should (string-prefix-p "1\nghostel-agents: No directory"
+                                     (funcall ask "spawn" "--dir" "none" "fake")))
+            (should (string-prefix-p "1\nghostel-agents: Usage:"
+                                     (funcall ask "spawn")))
+            ;; An agent without a plist of its own is one all the same.
+            (should (equal "0\nc2\n" (funcall ask "spawn" "bare")))
+            ;; Two live children is all this agent may have ...
+            (should (string-match-p "has its 2 children already"
+                                    (funcall ask "spawn" "fake")))
+            (kill-buffer (ghostel-agents--buffer-by-id "c1"))
+            (should (equal "0\nc3\n" (funcall ask "spawn" "fake")))
+            ;; ... and a child may have none.
+            (apply #'ghostel-agents--cli
+                   (mapcar #'ghostel-agents-test--base64
+                           (list out "c2" directory "spawn" "fake")))
+            (should (string-match-p "generation 1 may start no children"
+                                    (ghostel-agents-test--file out)))
+            ;; Whoever asks has to be a terminal of this Emacs.
+            (apply #'ghostel-agents--cli
+                   (mapcar #'ghostel-agents-test--base64
+                           (list out "nobody" directory "list")))
+            (should (string-match-p "no terminal with the id nobody"
+                                    (ghostel-agents-test--file out)))
+            (should (string-prefix-p "64\nghostel-agents: no command dance"
+                                     (funcall ask "dance")))
+            (should (string-match-p "Agents: fake, bare"
+                                    (funcall ask "help"))))
+        (delete-directory directory t)))))
+
+(ert-deftest ghostel-agents-test-cli-list-and-wait ()
+  "An agent sees its own descendants and waits while they work."
+  (ghostel-agents-test--with-clean-state
+    (let* ((ghostel-agents-wait-grace 30)
+           (parent (ghostel-agents-test--agent "*t-parent*" "p"))
+           (busy (ghostel-agents-test--agent
+                  "*t-busy*" "b" "p"
+                  '(("" :state working :title "Tests" :msg "Running"))))
+           (grand (ghostel-agents-test--agent
+                   "*t-grand*" "g" "b" '(("" :state done))))
+           (quiet (ghostel-agents-test--agent "*t-quiet*" "q" "p"))
+           (other (ghostel-agents-test--agent
+                   "*t-other*" "o" nil '(("" :state working))))
+           (run (lambda (&rest words)
+                  (ghostel-agents--cli-run "p" "/" words)))
+           (ids (lambda (answer)
+                  (mapcar (lambda (child) (alist-get 'id child))
+                          (json-read-from-string (cdr answer))))))
+      (ignore parent grand other)
+      ;; Its children and theirs, as JSON; not the agents of others.
+      (let* ((answer (funcall run "list"))
+             (children (json-read-from-string (cdr answer)))
+             (first (seq-find (lambda (child) (equal "b" (alist-get 'id child)))
+                              children)))
+        (should (eql 0 (car answer)))
+        (should (equal '("b" "g" "q") (sort (funcall ids answer) #'string<)))
+        (should (equal "p" (alist-get 'parent first)))
+        (should (equal "working" (alist-get 'state first)))
+        (should (equal "Tests" (alist-get 'title first)))
+        (should (equal "Running" (alist-get 'message first)))
+        (should (eq t (alist-get 'live first))))
+      (should (equal '("g") (funcall ids (funcall run "list" "g"))))
+      (should-error (funcall run "list" "o"))
+      (should-error (funcall run "list" "p"))
+      (should (equal "[]" (cdr (ghostel-agents--cli-run "g" "/" '("list")))))
+      ;; 75 says not yet: a child works.
+      (should (equal '(75) (funcall run "wait")))
+      (should (equal '(75) (funcall run "wait" "b" "q")))
+      (should (eql 0 (car (funcall run "wait" "q" "g"))))
+      (with-current-buffer busy
+        (setq ghostel-program-status '(("" :state done))))
+      (should (eql 0 (car (funcall run "wait"))))
+      ;; Told something, a child gets time to report that it works ...
+      (with-current-buffer quiet
+        (setq ghostel-agents--told (float-time)))
+      (should (equal '(75) (funcall run "wait" "q")))
+      ;; ... unless it asks for you, did work since, or the time is up.
+      (with-current-buffer quiet
+        (setq ghostel-program-status '(("" :state blocked :kind question))))
+      (should (eql 0 (car (funcall run "wait" "q"))))
+      (with-current-buffer quiet
+        (setq ghostel-program-status '(("" :state idle))
+              ghostel-agents--worked t))
+      (should (eql 0 (car (funcall run "wait" "q"))))
+      (with-current-buffer quiet
+        (setq ghostel-agents--worked nil
+              ghostel-agents--told (- (float-time) 31)))
+      (should (eql 0 (car (funcall run "wait" "q"))))
+      ;; A report of work is remembered when it comes.
+      (with-current-buffer quiet
+        (setq ghostel-agents--told (float-time))
+        (ghostel-agents--note-status "" nil '(:state working))
+        (should ghostel-agents--worked))
+      ;; One that exited no longer works.
+      (with-current-buffer busy
+        (setq ghostel-program-status '(("" :state working)))
+        (kill-local-variable 'ghostel--pty-out-function))
+      (should (eql 0 (car (funcall run "wait" "b"))))
+      (with-current-buffer quiet
+        (setq ghostel-program-status nil)
+        (kill-local-variable 'ghostel--pty-out-function))
+      (should (equal "exited"
+                     (alist-get 'state (ghostel-agents--cli-record quiet)))))))
+
+(ert-deftest ghostel-agents-test-cli-steer ()
+  "An agent types to its children, but answers no permission for them."
+  (ghostel-agents-test--with-clean-state
+    (let* ((ghostel-agents-steer-blocked '(question))
+           (parent (ghostel-agents-test--agent "*t-parent*" "p"))
+           (child (ghostel-agents-test--agent
+                   "*t-child*" "c" "p" '(("" :state idle))))
+           (other (ghostel-agents-test--agent "*t-other*" "o"))
+           (typed nil)
+           (run (lambda (&rest words)
+                  (ghostel-agents--cli-run "p" "/" words))))
+      (ignore parent other)
+      (cl-letf (((symbol-function 'ghostel-agents--type-line)
+                 (lambda (buffer text) (push (list 'line buffer text) typed)))
+                ((symbol-function 'ghostel-paste-string)
+                 (lambda (text) (push (list 'paste (current-buffer) text) typed)))
+                ((symbol-function 'ghostel-send-key)
+                 (lambda (&rest key) (push (cons 'key key) typed))))
+        ;; The words after the id are one line, and the child is taken
+        ;; for busy from then on.
+        (should (equal '(0) (funcall run "send" "c" "run the" "tests ✓")))
+        (should (equal `((line ,child "run the tests ✓")) typed))
+        (should (buffer-local-value 'ghostel-agents--told child))
+        (should (equal '(75) (funcall run "wait" "c")))
+        (funcall run "send" "--no-enter" "c" "half a line")
+        (should (equal `(paste ,child "half a line") (car typed)))
+        (setq typed nil)
+        (funcall run "key" "c" "down" "enter" "ctrl-c")
+        (should (equal '((key "c" "ctrl") (key "return") (key "down")) typed))
+        (should-error (funcall run "key" "c" "f13"))
+        (should-error (funcall run "send" "c"))
+        ;; Only its own children.
+        (should-error (funcall run "send" "o" "hello"))
+        ;; A question it may answer; a permission is yours to give.
+        (setq typed nil)
+        (with-current-buffer child
+          (setq ghostel-program-status
+                '(("" :state blocked :kind question))))
+        (funcall run "send" "c" "the second one")
+        (should typed)
+        (dolist (status '((("" :state blocked :kind permission))
+                          (("" :state blocked :kind auth))
+                          (("" :state blocked))
+                          (("" :state working)
+                           ("task" :state blocked :kind permission))))
+          (setq typed nil)
+          (with-current-buffer child
+            (setq ghostel-program-status status))
+          (should (string-match-p
+                   "only the user may give"
+                   (cadr (should-error (funcall run "send" "c" "1")))))
+          (should-error (funcall run "key" "c" "enter"))
+          (should-not typed))
+        ;; Unless you said otherwise.
+        (let ((ghostel-agents-steer-blocked '(question permission)))
+          (with-current-buffer child
+            (setq ghostel-program-status
+                  '(("" :state blocked :kind permission))))
+          (funcall run "send" "c" "1")
+          (should typed))
+        ;; Nothing is typed to a terminal whose program is gone.
+        (with-current-buffer child
+          (setq ghostel-program-status nil)
+          (kill-local-variable 'ghostel--pty-out-function))
+        (should-error (funcall run "send" "c" "anyone there?"))))))
+
+(ert-deftest ghostel-agents-test-cli-read-and-kill ()
+  "An agent reads the end of a child's terminal and ends its children."
+  (ghostel-agents-test--with-clean-state
+    (let* ((ghostel-agents-read-lines 3)
+           (parent (ghostel-agents-test--agent "*t-parent*" "p"))
+           (child (ghostel-agents-test--agent "*t-child*" "c" "p"))
+           (grand (ghostel-agents-test--agent "*t-grand*" "g" "c"))
+           (sibling (ghostel-agents-test--agent "*t-sibling*" "s" "p"))
+           (run (lambda (caller &rest words)
+                  (ghostel-agents--cli-run caller "/" words))))
+      (cl-letf (((symbol-function 'ghostel--copy-all-text)
+                 (lambda (_term) "one  \ntwo\nthree\nfour\nfive   \n\n  \n")))
+        (with-current-buffer child
+          (setq-local ghostel--term t))
+        ;; The last lines, without the blank ones a screen ends in.
+        (should (equal '(0 . "three\nfour\nfive") (funcall run "p" "read" "c")))
+        (should (equal '(0 . "five")
+                       (funcall run "p" "read" "--lines" "1" "c")))
+        (should-error (funcall run "p" "read" "--lines" "many" "c"))
+        (should-error (funcall run "p" "read"))
+        ;; A terminal that was never drawn has nothing to read.
+        (should (equal '(0 . "") (funcall run "p" "read" "s"))))
+      ;; A child cannot end its parent or its sibling.
+      (should-error (funcall run "c" "kill" "p"))
+      (should-error (funcall run "c" "kill" "s"))
+      (should-error (funcall run "p" "kill"))
+      ;; Ending a child ends what it started.
+      (should (equal '(0) (funcall run "p" "kill" "c")))
+      (should-not (buffer-live-p child))
+      (should-not (buffer-live-p grand))
+      (should (buffer-live-p sibling))
+      (should (buffer-live-p parent)))))
+
+(defconst ghostel-agents-test--fake-emacsclient "#!/bin/sh
+# Stand-in for emacsclient: decode the words of the expression, the
+# last argument, note all but the first in the log and answer by
+# copying the reply to the file the first one names.
+[ -n \"$FAKE_FAILS\" ] && { echo 'no socket here'; exit 1; }
+for expression; do :; done
+first=
+: > \"$FAKE_LOG\"
+for word in $(printf %s \"$expression\" | grep -o '\"[A-Za-z0-9+/=]*\"' | tr -d '\"'); do
+  text=$(printf %s \"$word\" | base64 --decode)
+  if [ -z \"$first\" ]; then
+    first=$text
+  else
+    printf '%s|' \"$text\" >> \"$FAKE_LOG\"
+  fi
+done
+cp \"$FAKE_REPLY\" \"$first\"
+"
+  "Script that stands in for emacsclient under the shell command.")
+
+(ert-deftest ghostel-agents-test-cli-script ()
+  "The shell command carries its words to Emacs and the answer back."
+  (let* ((directory (file-name-as-directory
+                     (file-truename
+                      (make-temp-file "ghostel-agents-test-" t))))
+         (ghostel-agents-cli-directory directory)
+         (command (expand-file-name "ghostel-agents"
+                                    (ghostel-agents--cli-directory)))
+         (reply (expand-file-name "reply" directory))
+         (log (expand-file-name "log" directory))
+         (errors (expand-file-name "errors" directory))
+         (environment
+          (list "GHOSTEL_AGENTS_ID=p"
+                "GHOSTEL_AGENTS_SOCKET=/nonexistent/socket"
+                (concat "GHOSTEL_AGENTS_EMACSCLIENT="
+                        (ghostel-agents-test--write-script
+                         directory "emacsclient"
+                         ghostel-agents-test--fake-emacsclient))
+                (concat "FAKE_REPLY=" reply)
+                (concat "FAKE_LOG=" log)))
+         (run (lambda (answer environment &rest words)
+                ;; Return (STATUS STDOUT STDERR).
+                (with-temp-file reply (insert answer))
+                (with-temp-buffer
+                  (let* ((process-environment
+                          (append environment process-environment))
+                         (default-directory directory)
+                         (status (apply #'call-process command nil
+                                        (list t errors) nil words)))
+                    (list status (buffer-string)
+                          (ghostel-agents-test--file errors)))))))
+    (unwind-protect
+        (progn
+          (should (file-executable-p command))
+          ;; Written once; a changed copy is written again.
+          (let ((time (file-attribute-modification-time
+                       (file-attributes command))))
+            (ghostel-agents--cli-directory)
+            (should (equal time (file-attribute-modification-time
+                                 (file-attributes command))))
+            (with-temp-file command (insert "#!/bin/sh\n"))
+            (ghostel-agents--cli-directory)
+            (should (equal ghostel-agents--cli-script
+                           (ghostel-agents-test--file command))))
+          ;; What Emacs prints goes to the output, with its status.
+          (should (equal '(0 "c1\n" "")
+                         (funcall run "0\nc1\n" environment
+                                  "spawn" "fake" "it's a \"test\" of $HOME;"
+                                  "second ✓")))
+          ;; The id, the directory, then every word as it was typed.
+          (should (equal (concat "p|" (directory-file-name directory)
+                                 "|spawn|fake|it's a \"test\" of $HOME;"
+                                 "|second ✓|")
+                         (ghostel-agents-test--file log)))
+          (should (equal '(0 "" "") (funcall run "0\n" environment "send")))
+          ;; A failure goes to the error stream.
+          (should (equal '(1 "" "ghostel-agents: No agent\n")
+                         (funcall run "1\nghostel-agents: No agent\n"
+                                  environment "spawn" "x")))
+          (should (equal 70 (car (funcall run "" environment "list"))))
+          ;; `wait' asks until the answer is no longer 75, or gives up.
+          (should (equal '(0 "[]\n" "")
+                         (funcall run "0\n[]\n" environment "wait")))
+          (should (equal 124 (car (funcall run "75\n" environment
+                                           "wait" "--timeout" "0" "c1"))))
+          (should (equal "p|" (substring (ghostel-agents-test--file log) 0 2)))
+          (should (string-suffix-p "|list|c1|"
+                                   (ghostel-agents-test--file log)))
+          (should (equal 64 (car (funcall run "0\n" environment
+                                          "wait" "--timeout" "soon"))))
+          ;; Without the Emacs, or outside an agent's terminal, it says so.
+          (pcase-let ((`(,status ,_ ,problem)
+                       (funcall run "0\n" (cons "FAKE_FAILS=1" environment)
+                                "list")))
+            (should (eql 69 status))
+            (should (string-match-p "does not answer: no socket here" problem)))
+          (pcase-let ((`(,status ,_ ,problem)
+                       (funcall run "0\n" '("GHOSTEL_AGENTS_ID") "list")))
+            (should (eql 69 status))
+            (should (string-match-p "no terminal that ghostel-agents started"
+                                    problem))))
+      (delete-directory directory t))))
+
+(defconst ghostel-agents-test--fake-parent "#!/bin/sh
+# Stand-in for an agent that starts a child: hand the first argument
+# to one, write what the command answers to the file the environment
+# names, then wait.
+ghostel-agents spawn fake \"$1\" > \"$GHOSTEL_AGENTS_TEST_CHILD\" 2>&1
+exec cat
+"
+  "Script that stands in for an agent with a child.")
+
+(ert-deftest ghostel-agents-test-children ()
+  "An agent starts a child from its terminal, then reads and steers it."
+  :tags '(native)
+  (skip-unless (ghostel-agents-test--native-p))
+  (skip-unless (executable-find "emacsclient"))
+  (ghostel-agents-test--with-clean-state
+    (ghostel-agents-test--with-scripts
+      (let* ((ghostel-shell "/bin/sh")
+             (ghostel-agents-shell-settle-time 0.3)
+             (ghostel-agents-cli-directory scripts)
+             (server-name (format "ghostel-agents-test-%d" (emacs-pid)))
+             (answer (expand-file-name "child" scripts))
+             (ghostel-agents-alist
+              (cons `("parent"
+                      :command ,(ghostel-agents-test--write-script
+                                 scripts "fake-parent"
+                                 ghostel-agents-test--fake-parent)
+                      :env (,(concat "GHOSTEL_AGENTS_TEST_CHILD=" answer)))
+                    ghostel-agents-alist))
+             (prompt "child: it's \"quoted\" ✓")
+             (parent nil)
+             (run (lambda (&rest words)
+                    (ghostel-agents--cli-run
+                     (buffer-local-value 'ghostel-agents-id parent)
+                     scripts words))))
+        (unwind-protect
+            (progn
+              (server-start)
+              (setq parent (ghostel-agents--launch "parent" prompt scripts))
+              ;; The command printed the id of the child it started.
+              (let* ((id (ghostel-agents-test--wait
+                          (lambda ()
+                            (and (file-exists-p answer)
+                                 (let ((text (string-trim
+                                              (ghostel-agents-test--file
+                                               answer))))
+                                   (and (not (string-empty-p text)) text))))
+                          30))
+                     (child (ghostel-agents--buffer-by-id id)))
+                (should child)
+                (should (equal (buffer-local-value 'ghostel-agents-id parent)
+                               (buffer-local-value 'ghostel-agents-parent
+                                                   child)))
+                ;; The child got the prompt, byte for byte.
+                (ghostel-agents-test--wait
+                 (lambda ()
+                   (equal prompt (ghostel-agents-test--argument scripts))))
+                (ghostel-agents-test--wait
+                 (lambda () (buffer-local-value 'ghostel-program-status child)))
+                ;; The dashboard lists it under its parent.
+                (save-window-excursion
+                  (ghostel-agents-list)
+                  (let ((rows (ghostel-agents-test--rows)))
+                    (should (equal (list parent child) (mapcar #'car rows)))
+                    (should (string-prefix-p "└ " (nth 3 (assq child rows))))))
+                ;; It reports work, so the parent has to wait for it.
+                (should (equal '(75) (funcall run "wait")))
+                ;; What the parent sends arrives, and it can read that.
+                (funcall run "send" id "a line for the child")
+                (ghostel-agents-test--wait
+                 (lambda ()
+                   (string-match-p "a line for the child"
+                                   (cdr (funcall run "read" id)))))
+                (funcall run "kill" id)
+                (should-not (buffer-live-p child))
+                (should (equal "[]" (cdr (funcall run "list"))))))
+          (server-force-delete))))))
 
 (provide 'ghostel-agents-test)
 

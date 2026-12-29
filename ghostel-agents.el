@@ -55,15 +55,30 @@
 ;; remote shell nor the locale of the ssh session can mangle them.
 ;; `ghostel-agents--dump-statuses' and `ghostel-agents--remote-start'
 ;; do the work on the far side.
+;;
+;; An agent started here can start agents of its own, its children,
+;; and read and steer them, with the shell command `ghostel-agents'
+;; that its terminal finds on PATH:
+;;
+;;   ghostel-agents spawn claude "Review the open pull requests"
+;;
+;; The command asks the Emacs that hosts the terminal through
+;; emacsclient; `ghostel-agents--cli' answers it.  The dashboard lists
+;; children under the agent that started them.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'subr-x)
 (require 'format-spec)
+(require 'json)
 (require 'project)
+(require 'server)
 (require 'tabulated-list)
 (require 'ghostel)
+
+(defvar ghostel--term)
+(declare-function ghostel--copy-all-text "ghostel-module")
 
 
 ;;; Customization
@@ -265,6 +280,45 @@ once ghostel's terminfo entry is installed there."
   "Whether to attach to an agent right after starting it in another daemon."
   :type 'boolean)
 
+(defcustom ghostel-agents-max-depth 1
+  "How many generations of children agents may start.
+An agent you start is generation 0.  With 1, the default, it may start
+children and they may start none; with 0 no agent starts another.
+What you start yourself is not counted."
+  :type 'natnum)
+
+(defcustom ghostel-agents-max-children 5
+  "How many live children an agent may have at a time."
+  :type 'natnum)
+
+(defcustom ghostel-agents-wait-grace 30
+  "Seconds an agent may take to report work after it was told something.
+That long after a child was started with a prompt or was sent text,
+`ghostel-agents wait' takes it for busy though it reports nothing yet.
+A program that never reports its status (OSC 7501) counts as finished
+once the time is up."
+  :type 'number)
+
+(defcustom ghostel-agents-steer-blocked '(question)
+  "What a blocked child may be waiting for and still hear from its parent.
+A list of the kinds a program reports along with the `blocked' state:
+`question', `permission' and `auth'.  A child blocked for a kind that
+is not listed, or for none, takes input from you alone.  Without
+`permission' here an agent cannot grant its child what the child has
+to ask you for."
+  :type '(set (const question) (const permission) (const auth)))
+
+(defcustom ghostel-agents-read-lines 200
+  "How many lines of a child's terminal `ghostel-agents read' prints."
+  :type 'natnum)
+
+(defcustom ghostel-agents-cli-directory
+  (locate-user-emacs-file "ghostel-agents/")
+  "Directory that holds the shell command `ghostel-agents', in bin/.
+The command is written there when an agent is started, and its
+directory is put first on PATH in the agent's terminal."
+  :type 'directory)
+
 
 ;;; Variables
 
@@ -273,6 +327,24 @@ once ghostel's terminfo entry is installed there."
 
 (defvar-local ghostel-agents-agent nil
   "Name of the agent `ghostel-agents-start' launched in this terminal.")
+
+(defvar-local ghostel-agents-id nil
+  "Id of this terminal among the ones ghostel-agents started, a string.
+The shell command `ghostel-agents' names terminals by it.")
+
+(defvar-local ghostel-agents-parent nil
+  "The `ghostel-agents-id' of the terminal whose agent started this one.
+Nil for an agent you started.")
+
+(defvar-local ghostel-agents--depth 0
+  "Generation of this terminal's agent: 0 for one you started.")
+
+(defvar-local ghostel-agents--told nil
+  "When the agent in this terminal was last told something, or nil.
+A `float-time', set when it starts with a prompt and when text is sent.")
+
+(defvar-local ghostel-agents--worked nil
+  "Non-nil once the agent reported work after `ghostel-agents--told'.")
 
 (defvar ghostel-agents-agent-history nil
   "Minibuffer history of agent names.")
@@ -367,7 +439,9 @@ A plist of plain data, so that it can travel between Emacsen:
 `:title' and `:msg' from the record `ghostel-agents--summary-entry'
 picks, `:title' falling back to the terminal title; `:directory';
 `:host' and `:method' when the directory is remote; `:live' while the
-terminal has a program; and `:agent', the name it was launched under."
+terminal has a program; `:agent', the name it was launched under; and
+`:id' and `:parent', its `ghostel-agents-id' and that of the terminal
+whose agent started it."
   (with-current-buffer buffer
     (let* ((entry (ghostel-agents--summary-entry ghostel-program-status))
            (record (cdr entry))
@@ -388,7 +462,9 @@ terminal has a program; and `:agent', the name it was launched under."
             :method (ghostel-agents--clean
                      (and remote (file-remote-p default-directory 'method)))
             :live (ghostel-agents--live-p buffer)
-            :agent ghostel-agents-agent))))
+            :agent ghostel-agents-agent
+            :id ghostel-agents-id
+            :parent ghostel-agents-parent))))
 
 (defun ghostel-agents--local-records ()
   "Return a record for every ghostel terminal of this Emacs.
@@ -471,32 +547,75 @@ a daemon may never be looked at."
                      (with-demoted-errors "ghostel-agents: %S"
                        (funcall function)))))))))))
 
-(defun ghostel-agents--launch (agent prompt directory &optional spec display)
+(defun ghostel-agents--buffer-by-id (id)
+  "Return the terminal buffer whose `ghostel-agents-id' is ID, or nil."
+  (and (stringp id)
+       (seq-find (lambda (buffer)
+                   (equal id (buffer-local-value 'ghostel-agents-id buffer)))
+                 (ghostel-buffer-list))))
+
+(defun ghostel-agents--new-id ()
+  "Return an id that no terminal of this Emacs has."
+  (let ((id nil))
+    (while (or (null id) (ghostel-agents--buffer-by-id id))
+      (setq id (format "%08x" (random #x100000000))))
+    id))
+
+(defun ghostel-agents--note-status (_id _old new)
+  "Remember that the agent in this terminal reports work, when NEW says so.
+For `ghostel-program-status-functions'."
+  (when (and ghostel-agents-id (eq (plist-get new :state) 'working))
+    (setq ghostel-agents--worked t)))
+
+(defun ghostel-agents--launch (agent prompt directory
+                                     &optional spec display parent)
   "Start AGENT in a new ghostel terminal in DIRECTORY and return its buffer.
 PROMPT is the first thing to tell the agent, or nil.  SPEC describes
 the agent as the plists of `ghostel-agents-alist' do; by default it is
 looked up there.  DISPLAY is a `display-buffer' action that shows the
-terminal, or nil to leave it in the background."
+terminal, or nil to leave it in the background.  PARENT is the
+`ghostel-agents-id' of the terminal whose agent this one is a child
+of, or nil."
   (let* ((spec (or spec (ghostel-agents--agent-spec agent)))
          (prompt (and (stringp prompt) (not (string-blank-p prompt)) prompt))
          (default-directory
           (file-name-as-directory
            (expand-file-name (or directory default-directory))))
-         (env (append (plist-get spec :env) ghostel-agents-environment))
+         (id (ghostel-agents--new-id))
+         ;; The command reaches this Emacs through a socket and a file,
+         ;; which a shell on another machine has not.
+         (cli (and (not (file-remote-p default-directory))
+                   (ghostel-agents--cli-directory)))
+         (env (append (plist-get spec :env) ghostel-agents-environment
+                      (and cli (ghostel-agents--cli-environment id))))
          (hook ghostel-pre-spawn-hook)
          ;; `process-environment' is bound to the child's environment
          ;; while the hook runs, and its first entry for a variable wins.
          (ghostel-pre-spawn-hook
           (cons (lambda ()
-                  (setq process-environment (append env process-environment)))
+                  (setq process-environment (append env process-environment))
+                  (when cli
+                    (setenv "PATH" (concat cli path-separator
+                                           (getenv "PATH")))))
                 (if (or (functionp hook) (not (listp hook)))
                     (list hook)
                   hook)))
          (buffer (ghostel-create
                   (ghostel-agents--buffer-name agent default-directory)
-                  display)))
+                  display))
+         (parent-buffer (ghostel-agents--buffer-by-id parent)))
+    (add-hook 'ghostel-program-status-functions #'ghostel-agents--note-status)
     (with-current-buffer buffer
-      (setq ghostel-agents-agent agent))
+      (setq ghostel-agents-agent agent
+            ghostel-agents-id id
+            ghostel-agents-parent (and (stringp parent) parent)
+            ghostel-agents--depth
+            (cond (parent-buffer
+                   (1+ (buffer-local-value 'ghostel-agents--depth
+                                           parent-buffer)))
+                  (parent 1)
+                  (t 0))
+            ghostel-agents--told (and prompt (float-time))))
     (ghostel-agents--when-ready
      buffer
      (lambda ()
@@ -583,13 +702,14 @@ calls this through emacsclient for its dashboard."
   (mapcar #'ghostel-agents--buffer-record (ghostel-buffer-list)))
 
 ;;;###autoload
-(defun ghostel-agents--remote-start (agent &optional prompt directory spec)
+(defun ghostel-agents--remote-start (agent &optional prompt directory spec
+                                           parent)
   "Start AGENT in a new background terminal of this Emacs.
-PROMPT, DIRECTORY and SPEC are as for `ghostel-agents--launch';
+PROMPT, DIRECTORY, SPEC and PARENT are as for `ghostel-agents--launch';
 DIRECTORY defaults to the home directory.  Return the buffer name.
 Another Emacs calls this through emacsclient."
   (buffer-name
-   (ghostel-agents--launch agent prompt (or directory "~/") spec)))
+   (ghostel-agents--launch agent prompt (or directory "~/") spec nil parent)))
 
 ;;;###autoload
 (defun ghostel-agents--serve (payload)
@@ -623,6 +743,415 @@ for `ghostel-agents--remote-start'.  The answer is
     (if (get-buffer name)
         (switch-to-buffer name)
       (message "ghostel-agents: no buffer named %s" name))
+    nil))
+
+
+;;; Children: what the command of an agent's terminal is answered
+
+(defconst ghostel-agents--cli-script "#!/bin/sh
+# ghostel-agents: start, watch, read and steer child agents from the
+# terminal of an agent.  It asks the Emacs that hosts the terminal.
+# ghostel-agents.el writes this file and overwrites what you change.
+
+if [ -z \"$GHOSTEL_AGENTS_ID\" ]; then
+  echo 'ghostel-agents: this is no terminal that ghostel-agents started' >&2
+  exit 69
+fi
+if [ -z \"$GHOSTEL_AGENTS_SOCKET\" ]; then
+  echo 'ghostel-agents: the Emacs of this terminal has no server socket' >&2
+  exit 69
+fi
+
+# ask WORD...: hand the words to Emacs, print its answer and return the
+# status it gives; 75 says not yet.
+ask() {
+  out=$(mktemp \"${TMPDIR:-/tmp}/ghostel-agents.XXXXXX\") || return 70
+  expr='(progn (require (quote ghostel-agents)) (ghostel-agents--cli'
+  for word in \"$out\" \"$GHOSTEL_AGENTS_ID\" \"$PWD\" \"$@\"; do
+    expr=\"$expr \\\"$(printf %s \"$word\" | base64 | tr -d '\\n')\\\"\"
+  done
+  if ! problem=$(\"${GHOSTEL_AGENTS_EMACSCLIENT:-emacsclient}\" \\
+                   -s \"$GHOSTEL_AGENTS_SOCKET\" -e \"$expr))\" 2>&1); then
+    rm -f \"$out\"
+    echo \"ghostel-agents: the Emacs of this terminal does not answer: $problem\" >&2
+    return 69
+  fi
+  status=$(sed -n 1p \"$out\")
+  case $status in
+    0) sed 1d \"$out\" ;;
+    75) ;;
+    '' | *[!0-9]*)
+      status=70
+      echo 'ghostel-agents: the Emacs of this terminal gave no answer' >&2 ;;
+    *) sed 1d \"$out\" >&2 ;;
+  esac
+  rm -f \"$out\"
+  return \"$status\"
+}
+
+case $1 in
+  wait)
+    shift
+    limit=
+    if [ \"$1\" = --timeout ]; then
+      case $2 in
+        '' | *[!0-9]*)
+          echo 'ghostel-agents: --timeout needs a number of seconds' >&2
+          exit 64 ;;
+      esac
+      limit=$2
+      shift 2
+    fi
+    start=$(date +%s)
+    while :; do
+      ask wait \"$@\"
+      status=$?
+      [ \"$status\" -eq 75 ] || exit \"$status\"
+      if [ -n \"$limit\" ] && [ $(($(date +%s) - start)) -ge \"$limit\" ]; then
+        ask list \"$@\"
+        exit 124
+      fi
+      sleep 2
+    done ;;
+  *)
+    ask \"$@\"
+    exit $? ;;
+esac
+"
+  "The shell command `ghostel-agents', which an agent runs in its terminal.
+It hands its arguments to `ghostel-agents--cli' through emacsclient,
+each as base64 text so that no shell and no reader can mangle them,
+and prints what that writes to the file it names.")
+
+(defconst ghostel-agents--cli-usage "\
+usage: ghostel-agents COMMAND
+
+  spawn [--dir DIR] AGENT [PROMPT]  start a child agent and print its id
+  list [ID...]                      children and what they report, as JSON
+  wait [--timeout SECONDS] [ID...]  return once no child is working
+  read [--lines N] ID               print the end of a child's terminal
+  send [--no-enter] ID TEXT         type TEXT to a child and press Enter
+  key ID KEY...                     press keys in a child: enter escape tab
+                                    backspace up down left right ctrl-c
+  kill ID...                        end children, and theirs
+
+Children are the agents this one started and the ones those started.
+Without an ID, list and wait take all of them.  A child's state is
+working, done, idle, blocked (it waits for an answer; kind says for
+what), error, exited, or null when its program reports none.  With
+--timeout, wait exits with status 124 when the time is up.  A child
+blocked on a permission takes input from the user alone."
+  "What `ghostel-agents help' prints, before the names of the agents.")
+
+(defconst ghostel-agents--cli-keys
+  '(("enter" "return") ("return" "return") ("escape" "escape")
+    ("esc" "escape") ("tab" "tab") ("backspace" "backspace")
+    ("up" "up") ("down" "down") ("left" "left") ("right" "right")
+    ("ctrl-c" "c" "ctrl"))
+  "Keys `ghostel-agents key' presses: (NAME . ARGUMENTS of `ghostel-send-key').")
+
+(defun ghostel-agents--cli-directory ()
+  "Write the shell command `ghostel-agents' and return its directory.
+Return nil when it cannot be written."
+  (let* ((directory (expand-file-name "bin" ghostel-agents-cli-directory))
+         (file (expand-file-name "ghostel-agents" directory)))
+    (condition-case nil
+        (progn
+          (unless (and (file-executable-p file)
+                       (equal ghostel-agents--cli-script
+                              (with-temp-buffer
+                                (insert-file-contents file)
+                                (buffer-string))))
+            (make-directory directory t)
+            (let ((coding-system-for-write 'utf-8-unix))
+              (write-region ghostel-agents--cli-script nil file nil 'silent))
+            (set-file-modes file #o755))
+          directory)
+      (file-error nil))))
+
+(defun ghostel-agents--cli-environment (id)
+  "Return the environment the command `ghostel-agents' needs in terminal ID.
+A list of \"KEY=VALUE\" strings: the id, the socket of this Emacs's
+server and the emacsclient that came with this Emacs, if it is found."
+  (let ((client (seq-find #'file-executable-p
+                          (list (expand-file-name "emacsclient"
+                                                  invocation-directory)
+                                (expand-file-name "bin/emacsclient"
+                                                  invocation-directory)))))
+    (delq nil
+          (list (concat "GHOSTEL_AGENTS_ID=" id)
+                (and server-socket-dir
+                     (not server-use-tcp)
+                     (concat "GHOSTEL_AGENTS_SOCKET="
+                             (expand-file-name server-name server-socket-dir)))
+                (and client
+                     (concat "GHOSTEL_AGENTS_EMACSCLIENT=" client))))))
+
+(defun ghostel-agents--children (id)
+  "Return the terminals whose agents the agent of terminal ID started."
+  (and (stringp id)
+       (seq-filter (lambda (buffer)
+                     (equal id (buffer-local-value 'ghostel-agents-parent
+                                                   buffer)))
+                   (ghostel-buffer-list))))
+
+(defun ghostel-agents--descendants (id)
+  "Return the children of terminal ID, each followed by its own."
+  (mapcan (lambda (buffer)
+            (cons buffer
+                  (ghostel-agents--descendants
+                   (buffer-local-value 'ghostel-agents-id buffer))))
+          (ghostel-agents--children id)))
+
+(defun ghostel-agents--busy-p (buffer)
+  "Return non-nil while the agent in BUFFER works or is about to.
+It is about to for `ghostel-agents-wait-grace' after it was told
+something, unless it reported work since or asks for attention."
+  (and (ghostel-agents--live-p buffer)
+       (with-current-buffer buffer
+         (let ((state (plist-get (cdr (ghostel-agents--summary-entry
+                                       ghostel-program-status))
+                                 :state)))
+           (when (eq state 'working)
+             (setq ghostel-agents--worked t))
+           (or (eq state 'working)
+               (and (not (memq state '(blocked error)))
+                    ghostel-agents--told
+                    (not ghostel-agents--worked)
+                    (< (- (float-time) ghostel-agents--told)
+                       ghostel-agents-wait-grace)))))))
+
+(defun ghostel-agents--terminal-lines (buffer count)
+  "Return the last COUNT lines the terminal in BUFFER shows, as one string.
+Its scrollback counts; the blank lines at its end do not."
+  (let ((text (with-current-buffer buffer
+                (or (and (bound-and-true-p ghostel--term)
+                         (fboundp 'ghostel--copy-all-text)
+                         (ghostel--copy-all-text ghostel--term))
+                    ""))))
+    (string-join (last (mapcar #'string-trim-right
+                               (split-string (string-trim-right text) "\n"))
+                       count)
+                 "\n")))
+
+(defun ghostel-agents--cli-options (words valued flags)
+  "Split WORDS into the options they start with and the rest.
+VALUED lists the options that take a value, FLAGS the ones that do
+not.  Return (OPTIONS . REST) with OPTIONS an alist; the word \"--\"
+ends the options."
+  (let ((options nil))
+    (while (and words
+                (string-prefix-p "--" (car words))
+                (not (equal "--" (car words))))
+      (let ((word (pop words)))
+        (cond ((member word flags) (push (cons word t) options))
+              ((not (member word valued)) (error "Unknown option %s" word))
+              ((null words) (error "Option %s needs a value" word))
+              (t (push (cons word (pop words)) options)))))
+    (when (equal "--" (car words))
+      (pop words))
+    (cons options words)))
+
+(defun ghostel-agents--cli-targets (caller ids)
+  "Return the terminals IDS name among the descendants of terminal CALLER.
+All of its descendants when IDS is nil."
+  (let ((descendants (ghostel-agents--descendants caller)))
+    (if (null ids)
+        descendants
+      (mapcar (lambda (id)
+                (or (seq-find (lambda (buffer)
+                                (equal id (buffer-local-value
+                                           'ghostel-agents-id buffer)))
+                              descendants)
+                    (error "This agent has no child with the id %s" id)))
+              ids))))
+
+(defun ghostel-agents--cli-record (buffer)
+  "Return what the command tells about the terminal in BUFFER.
+An alist that `json-encode' makes an object of."
+  (let* ((record (ghostel-agents--buffer-record buffer))
+         (state (plist-get record :state))
+         (kind (plist-get record :kind))
+         (live (plist-get record :live)))
+    `((id . ,(plist-get record :id))
+      (parent . ,(plist-get record :parent))
+      (agent . ,(plist-get record :agent))
+      (state . ,(cond (state (symbol-name state))
+                      ((not live) "exited")))
+      (kind . ,(and kind (symbol-name kind)))
+      (live . ,(if live t :json-false))
+      (title . ,(plist-get record :title))
+      (message . ,(plist-get record :msg))
+      (directory . ,(plist-get record :directory)))))
+
+(defun ghostel-agents--cli-report (buffers)
+  "Return the JSON text that describes the terminals in BUFFERS."
+  (let ((json-encoding-pretty-print t))
+    (json-encode (vconcat (mapcar #'ghostel-agents--cli-record buffers)))))
+
+(defun ghostel-agents--check-steerable (buffer)
+  "Signal an error unless another agent may type to the one in BUFFER.
+See `ghostel-agents-steer-blocked'."
+  (unless (ghostel-agents--live-p buffer)
+    (error "That child has exited"))
+  (pcase-dolist (`(,_ . ,record)
+                 (buffer-local-value 'ghostel-program-status buffer))
+    (let ((kind (plist-get record :kind)))
+      (when (and (eq (plist-get record :state) 'blocked)
+                 (not (memq kind ghostel-agents-steer-blocked)))
+        (error "That child waits for %s, which only the user may give"
+               (pcase kind
+                 ('permission "a permission")
+                 ('auth "a login")
+                 ('question "an answer")
+                 (_ "attention")))))))
+
+(defun ghostel-agents--cli-spawn (caller directory words)
+  "Start the child agent WORDS describe for the agent of terminal CALLER.
+DIRECTORY is where the command ran.  Return the child's id."
+  (pcase-let* ((`(,options . ,rest)
+                (ghostel-agents--cli-options words '("--dir") nil))
+               (agent (car rest))
+               (prompt (string-join (cdr rest) " "))
+               (parent (ghostel-agents--buffer-by-id caller))
+               (depth (buffer-local-value 'ghostel-agents--depth parent))
+               (target (file-name-as-directory
+                        (expand-file-name
+                         (or (cdr (assoc "--dir" options)) ".") directory))))
+    (unless agent
+      (error "Usage: ghostel-agents spawn [--dir DIR] AGENT [PROMPT]"))
+    (unless (assoc agent ghostel-agents-alist)
+      (error "No agent is called %s; there are: %s" agent
+             (string-join (mapcar #'car ghostel-agents-alist) ", ")))
+    (unless (< depth ghostel-agents-max-depth)
+      (error "An agent of generation %d may start no children" depth))
+    (unless (< (seq-count #'ghostel-agents--live-p
+                          (ghostel-agents--children caller))
+               ghostel-agents-max-children)
+      (error "This agent has its %d children already"
+             ghostel-agents-max-children))
+    (unless (file-directory-p target)
+      (error "No directory %s" target))
+    (buffer-local-value
+     'ghostel-agents-id
+     (ghostel-agents--launch agent prompt target nil nil caller))))
+
+(defun ghostel-agents--cli-send (caller words)
+  "Type what WORDS say to a child of the agent of terminal CALLER."
+  (pcase-let* ((`(,options . ,rest)
+                (ghostel-agents--cli-options words nil '("--no-enter")))
+               (`(,id . ,text) rest))
+    (unless (and id text)
+      (error "Usage: ghostel-agents send [--no-enter] ID TEXT"))
+    (let ((buffer (car (ghostel-agents--cli-targets caller (list id))))
+          (text (string-join text " ")))
+      (ghostel-agents--check-steerable buffer)
+      (if (assoc "--no-enter" options)
+          (with-current-buffer buffer
+            (ghostel-paste-string text))
+        (ghostel-agents--type-line buffer text)
+        (with-current-buffer buffer
+          (setq ghostel-agents--told (float-time)
+                ghostel-agents--worked nil))))))
+
+(defun ghostel-agents--cli-key (caller words)
+  "Press the keys WORDS name in a child of the agent of terminal CALLER."
+  (pcase-let* ((`(,id . ,keys) words))
+    (unless (and id keys)
+      (error "Usage: ghostel-agents key ID KEY"))
+    (let ((buffer (car (ghostel-agents--cli-targets caller (list id))))
+          (presses (mapcar (lambda (key)
+                             (or (cdr (assoc key ghostel-agents--cli-keys))
+                                 (error "No key is called %s; there are: %s"
+                                        key
+                                        (string-join
+                                         (mapcar #'car ghostel-agents--cli-keys)
+                                         " "))))
+                           keys)))
+      (ghostel-agents--check-steerable buffer)
+      (with-current-buffer buffer
+        (dolist (press presses)
+          (apply #'ghostel-send-key press))
+        (when (member '("return") presses)
+          (setq ghostel-agents--told (float-time)
+                ghostel-agents--worked nil))))))
+
+(defun ghostel-agents--cli-run (caller directory words)
+  "Do what the command WORDS asks for the agent of terminal CALLER.
+DIRECTORY is where the command ran.  Return (STATUS . TEXT): the exit
+status of the command and what it prints, a string or nil."
+  (unless (ghostel-agents--buffer-by-id caller)
+    (error "This Emacs has no terminal with the id %s" caller))
+  (pcase words
+    (`("spawn" . ,rest)
+     (cons 0 (ghostel-agents--cli-spawn caller directory rest)))
+    (`("list" . ,ids)
+     (cons 0 (ghostel-agents--cli-report
+              (ghostel-agents--cli-targets caller ids))))
+    (`("wait" . ,ids)
+     (let ((buffers (ghostel-agents--cli-targets caller ids)))
+       (if (seq-some #'ghostel-agents--busy-p buffers)
+           (cons 75 nil)
+         (cons 0 (ghostel-agents--cli-report buffers)))))
+    (`("read" . ,rest)
+     (pcase-let* ((`(,options . ,ids)
+                   (ghostel-agents--cli-options rest '("--lines") nil))
+                  (lines (cdr (assoc "--lines" options))))
+       (unless (and (= 1 (length ids))
+                    (or (null lines) (string-match-p "\\`[0-9]+\\'" lines)))
+         (error "Usage: ghostel-agents read [--lines N] ID"))
+       (cons 0 (ghostel-agents--terminal-lines
+                (car (ghostel-agents--cli-targets caller ids))
+                (if lines
+                    (string-to-number lines)
+                  ghostel-agents-read-lines)))))
+    (`("send" . ,rest)
+     (ghostel-agents--cli-send caller rest)
+     (cons 0 nil))
+    (`("key" . ,rest)
+     (ghostel-agents--cli-key caller rest)
+     (cons 0 nil))
+    (`("kill" . ,ids)
+     (unless ids
+       (error "Usage: ghostel-agents kill ID"))
+     (dolist (buffer (ghostel-agents--cli-targets caller ids))
+       (dolist (doomed (cons buffer
+                             (ghostel-agents--descendants
+                              (buffer-local-value 'ghostel-agents-id buffer))))
+         (when (buffer-live-p doomed)
+           ;; Nobody is there to answer ghostel's question.
+           (let ((ghostel-query-before-killing nil))
+             (kill-buffer doomed)))))
+     (cons 0 nil))
+    ((or '() `("help" . ,_) `("--help" . ,_) `("-h" . ,_))
+     (cons 0 (format "%s\n\nAgents: %s" ghostel-agents--cli-usage
+                     (string-join (mapcar #'car ghostel-agents-alist) ", "))))
+    (_ (cons 64 (format "ghostel-agents: no command %s\n\n%s"
+                        (car words) ghostel-agents--cli-usage)))))
+
+;;;###autoload
+(defun ghostel-agents--cli (out caller directory &rest words)
+  "Answer the shell command `ghostel-agents' run in a terminal of this Emacs.
+OUT, CALLER, DIRECTORY and WORDS are base64 text: the file the answer
+goes to, the `ghostel-agents-id' of the terminal, the directory the
+command ran in and its arguments.  The answer is the command's exit
+status on a line, then what it prints."
+  (let* ((decode (lambda (text)
+                   (decode-coding-string (base64-decode-string text)
+                                         'utf-8 t)))
+         (answer (condition-case err
+                     (ghostel-agents--cli-run (funcall decode caller)
+                                              (funcall decode directory)
+                                              (mapcar decode words))
+                   (error (cons 1 (concat "ghostel-agents: "
+                                          (error-message-string err))))))
+         (text (cdr answer))
+         (coding-system-for-write 'utf-8-unix))
+    (write-region (format "%d\n%s" (car answer)
+                          (if (or (null text) (string-empty-p text))
+                              ""
+                            (concat (string-trim-right text "\n+") "\n")))
+                  nil (funcall decode out) nil 'silent)
     nil))
 
 
@@ -764,7 +1293,7 @@ when it could not be started."
 
 (defconst ghostel-agents--record-keys
   '(:buffer :state :kind :progress :app :title :msg :directory
-    :host :method :live :agent)
+    :host :method :live :agent :id :parent)
   "Keys of the records `ghostel-agents--buffer-record' returns.")
 
 (defun ghostel-agents--received-records (value)
@@ -901,16 +1430,31 @@ the Emacs there."
                       (ghostel-agents--clean (plist-get record :host))))
       '("local")))
 
-(defun ghostel-agents--record-entry (record)
-  "Return the `tabulated-list-entries' element for RECORD."
-  (list (ghostel-agents--record-id record)
-        (vector (ghostel-agents--record-status record)
-                (ghostel-agents--record-host record)
-                (or (ghostel-agents--clean (plist-get record :title))
-                    (ghostel-agents--clean (plist-get record :buffer))
-                    "")
-                (or (ghostel-agents--clean (plist-get record :directory)) "")
-                (or (ghostel-agents--clean (plist-get record :msg)) ""))))
+(defun ghostel-agents--record-title (record)
+  "Return the title the dashboard shows for RECORD."
+  (or (ghostel-agents--clean (plist-get record :title))
+      (ghostel-agents--clean (plist-get record :buffer))
+      ""))
+
+(defun ghostel-agents--record-entry (record &optional depth rank)
+  "Return the `tabulated-list-entries' element for RECORD.
+DEPTH counts the agents that started one another down to RECORD's;
+its title is indented that far.  RANK, when non-nil, is the status
+rank the row sorts by in place of its own."
+  (let ((status (ghostel-agents--record-status record))
+        (title (ghostel-agents--record-title record)))
+    (when rank
+      (put-text-property 0 (length status) 'ghostel-agents-rank rank status))
+    (list (ghostel-agents--record-id record)
+          (vector status
+                  (ghostel-agents--record-host record)
+                  (propertize (if (and depth (> depth 0))
+                                  (concat (make-string (* 2 (1- depth)) ?\s)
+                                          "└ " title)
+                                title)
+                              'ghostel-agents-title title)
+                  (or (ghostel-agents--clean (plist-get record :directory)) "")
+                  (or (ghostel-agents--clean (plist-get record :msg)) "")))))
 
 (defun ghostel-agents--record-shown-p (record)
   "Return non-nil when `ghostel-agents--filter' lets RECORD through."
@@ -933,24 +1477,91 @@ the Emacs there."
   "Return non-nil when row A sorts before row B by status."
   (< (ghostel-agents--entry-rank a) (ghostel-agents--entry-rank b)))
 
+(defun ghostel-agents--title-lessp (a b)
+  "Return non-nil when row A sorts before row B by title.
+The indentation of a child's title does not count."
+  (cl-flet ((title (entry)
+              (let ((cell (aref (cadr entry) 2)))
+                (or (get-text-property 0 'ghostel-agents-title cell) cell))))
+    (string-lessp (title a) (title b))))
+
+(defun ghostel-agents--record-key (record)
+  "Return what the `:parent' of another record names RECORD by, or nil.
+That is its id with the host of its Emacs: ids are per Emacs."
+  (let ((id (plist-get record :id)))
+    (and (stringp id) (cons (plist-get record :daemon) id))))
+
+(defun ghostel-agents--order-lessp (a b)
+  "Return non-nil when A comes before B, both lists (RANK HOST TITLE).
+By rank, then host with this machine first, then title."
+  (pcase-let ((`(,rank-a ,host-a ,title-a) a)
+              (`(,rank-b ,host-b ,title-b) b))
+    (cond ((/= rank-a rank-b) (< rank-a rank-b))
+          ((string= host-a host-b) (string-lessp title-a title-b))
+          ((string= host-a "local"))
+          ((string= host-b "local") nil)
+          (t (string-lessp host-a host-b)))))
+
 (defun ghostel-agents--entries ()
   "Return the rows of the dashboard, as `tabulated-list-entries' wants them.
-Ordered by status, then host with this machine first, then title.
-Sorting by a column keeps that order among the rows equal in it."
-  (sort (mapcar #'ghostel-agents--record-entry
-                (cl-remove-if-not #'ghostel-agents--record-shown-p
-                                  (ghostel-agents--records)))
-        (lambda (a b)
-          (let ((rank-a (ghostel-agents--entry-rank a))
-                (rank-b (ghostel-agents--entry-rank b))
-                (host-a (aref (cadr a) 1))
-                (host-b (aref (cadr b) 1)))
-            (cond ((/= rank-a rank-b) (< rank-a rank-b))
-                  ((string= host-a host-b)
-                   (string-lessp (aref (cadr a) 2) (aref (cadr b) 2)))
-                  ((string= host-a "local"))
-                  ((string= host-b "local") nil)
-                  (t (string-lessp host-a host-b)))))))
+Ordered by status, then host with this machine first, then title.  The
+children of an agent follow it, and the family sorts by the status of
+its most urgent member.  Sorting by a column keeps that order among
+the rows equal in it."
+  (let ((records (cl-remove-if-not #'ghostel-agents--record-shown-p
+                                   (ghostel-agents--records)))
+        (known (make-hash-table :test #'equal))
+        (children (make-hash-table :test #'equal))
+        (seen (make-hash-table :test #'eq))
+        (roots nil)
+        (entries nil))
+    (dolist (record records)
+      (when-let* ((key (ghostel-agents--record-key record)))
+        (puthash key record known)))
+    (dolist (record records)
+      (let* ((parent (plist-get record :parent))
+             (key (and (stringp parent)
+                       (cons (plist-get record :daemon) parent))))
+        (if (and key
+                 (gethash key known)
+                 (not (equal key (ghostel-agents--record-key record))))
+            (push record (gethash key children))
+          (push record roots))))
+    (cl-labels
+        ((rank (record trail)
+           ;; The most urgent of RECORD and what descends from it.
+           ;; TRAIL keeps records that name each other from looping.
+           (let ((key (ghostel-agents--record-key record)))
+             (apply #'min (ghostel-agents--record-rank record)
+                    (and key
+                         (not (member key trail))
+                         (mapcar (lambda (child) (rank child (cons key trail)))
+                                 (gethash key children))))))
+         (ordered (records)
+           (mapcar #'cdr
+                   (sort (mapcar
+                          (lambda (record)
+                            (cons (list (rank record nil)
+                                        (ghostel-agents--record-host record)
+                                        (ghostel-agents--record-title record))
+                                  record))
+                          (reverse records))
+                         (lambda (a b)
+                           (ghostel-agents--order-lessp (car a) (car b))))))
+         (emit (record depth family)
+           (unless (gethash record seen)
+             (puthash record t seen)
+             (push (ghostel-agents--record-entry record depth family) entries)
+             (dolist (child (ordered
+                             (gethash (ghostel-agents--record-key record)
+                                      children)))
+               (emit child (1+ depth) family)))))
+      (dolist (root (ordered roots))
+        (emit root 0 (rank root nil)))
+      ;; Records that name each other as parent hang from no root.
+      (dolist (record records)
+        (emit record 0 (ghostel-agents--record-rank record))))
+    (nreverse entries)))
 
 
 ;;; Dashboard redraw
@@ -1222,6 +1833,7 @@ Nil shows everything, (status . STATE) the terminals in that state and
   "f" #'ghostel-agents-filter
   "a" #'ghostel-agents-start
   "A" #'ghostel-agents-start-remote
+  "c" #'ghostel-agents-start-child
   "k" #'ghostel-agents-kill)
 
 (define-derived-mode ghostel-agents-list-mode tabulated-list-mode
@@ -1235,7 +1847,7 @@ Each line is a ghostel terminal with the status its program reports.
         tabulated-list-format
         [("Status" 19 ghostel-agents--status-lessp)
          ("Host" 14 t)
-         ("Title" 30 t)
+         ("Title" 30 ghostel-agents--title-lessp)
          ("Directory" 28 t)
          ("Message" 0 nil)]
         tabulated-list-padding 1
@@ -1257,7 +1869,9 @@ It lists every terminal of this Emacs and of the Emacs daemons on
 \\[ghostel-agents-refresh] asks the other machines for news, \
 \\[ghostel-agents-cycle-sort] sorts and \\[ghostel-agents-filter] narrows.
 \\[ghostel-agents-start] starts an agent here, \
-\\[ghostel-agents-start-remote] on another machine and \
+\\[ghostel-agents-start-remote] on another machine.
+\\[ghostel-agents-start-child] starts one \
+as a child of the agent on the line.
 \\[ghostel-agents-kill] kills a terminal.
 
 Return the dashboard buffer."
@@ -1320,20 +1934,78 @@ read all four."
   (if (eq ghostel-agents-remote-mode 'tramp)
       (ghostel-agents-start
        agent prompt (ghostel-agents--tramp-directory host directory))
-    (message "Starting %s on %s…" agent host)
-    (ghostel-agents--remote-request
-     host
-     (list 'start agent prompt directory (ghostel-agents--agent-spec agent))
-     (lambda (reply)
-       (pcase reply
-         (`(:ok ,(and (pred stringp) name))
-          (message "Started %s on %s in %s" agent host name)
-          (when (get-buffer ghostel-agents-buffer-name)
-            (ghostel-agents--query-host host))
-          (when ghostel-agents-attach-after-start
-            (ghostel-agents-attach host name)))
-         (`(,_ ,problem)
-          (message "Could not start %s on %s: %s" agent host problem)))))))
+    (ghostel-agents--start-on host agent prompt directory)))
+
+(defun ghostel-agents--start-on (host agent prompt directory &optional parent)
+  "Ask the daemon on HOST to start AGENT with PROMPT in DIRECTORY.
+PARENT is the `ghostel-agents-id' of the terminal there whose agent
+the new one is a child of, or nil.  The echo area tells how it went."
+  (message "Starting %s on %s…" agent host)
+  (ghostel-agents--remote-request
+   host
+   ;; A daemon with an older ghostel-agents takes no parent.
+   (append (list 'start agent prompt directory
+                 (ghostel-agents--agent-spec agent))
+           (and parent (list parent)))
+   (lambda (reply)
+     (pcase reply
+       (`(:ok ,(and (pred stringp) name))
+        (message "Started %s on %s in %s" agent host name)
+        (when (get-buffer ghostel-agents-buffer-name)
+          (ghostel-agents--query-host host))
+        (when ghostel-agents-attach-after-start
+          (ghostel-agents-attach host name)))
+       (`(,_ ,problem)
+        (message "Could not start %s on %s: %s" agent host problem))))))
+
+
+;;; Starting a child yourself
+
+(defun ghostel-agents--parent-at-point ()
+  "Return the agent on this line of the dashboard, as a parent to be.
+A list (ID DIRECTORY HOST): its `ghostel-agents-id', its directory and
+the host of its daemon, nil for this Emacs.  Signal an error when the
+line has no agent that ghostel-agents started."
+  (pcase-let
+      ((`(,id ,directory ,host)
+        (pcase (tabulated-list-get-id)
+          ((and (pred bufferp) (pred buffer-live-p) buffer)
+           (list (buffer-local-value 'ghostel-agents-id buffer)
+                 (buffer-local-value 'default-directory buffer)
+                 nil))
+          (`(,host . ,(and (pred stringp) name))
+           (let ((record (seq-find
+                          (lambda (record)
+                            (equal name (plist-get record :buffer)))
+                          (plist-get (gethash host ghostel-agents--remote)
+                                     :records))))
+             (list (plist-get record :id)
+                   ;; A TRAMP directory there is given without its host.
+                   (and (not (plist-get record :host))
+                        (plist-get record :directory))
+                   host))))))
+    (unless (stringp id)
+      (user-error "No agent that ghostel-agents started is on this line"))
+    (list id directory host)))
+
+(defun ghostel-agents-start-child (agent &optional prompt)
+  "Start AGENT as a child of the agent on this line and tell it PROMPT.
+The child starts in the background, in the Emacs of its parent and in
+its directory, and the dashboard lists it under the parent.  The parent
+can read and steer it with the shell command `ghostel-agents'.
+`ghostel-agents-max-depth' and `ghostel-agents-max-children' limit
+what agents start, not what you start here.
+
+Interactively, read AGENT and PROMPT."
+  (interactive
+   (progn (ghostel-agents--parent-at-point)
+          (list (ghostel-agents--read-agent) (ghostel-agents--read-prompt)))
+   ghostel-agents-list-mode)
+  (pcase-let ((`(,id ,directory ,host) (ghostel-agents--parent-at-point)))
+    (if host
+        (ghostel-agents--start-on host agent prompt directory id)
+      (ghostel-agents--launch agent prompt directory nil nil id)
+      (ghostel-agents--redisplay))))
 
 (provide 'ghostel-agents)
 
