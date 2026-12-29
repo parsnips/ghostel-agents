@@ -55,9 +55,13 @@ Non-nil LIVE makes it count as having a program."
 
 (defmacro ghostel-agents-test--with-clean-state (&rest body)
   "Run BODY without dashboard, remote answers or user configuration.
-Buffers BODY leaves behind are killed."
+Buffers BODY leaves behind are killed, and the shell command for
+agents goes to a directory that is deleted afterwards."
   (declare (indent 0) (debug t))
   `(let ((ghostel-agents-remote-hosts nil)
+         (ghostel-agents-cli-directory
+          (file-name-as-directory
+           (make-temp-file "ghostel-agents-test-cli-" t)))
          (ghostel-agents--remote (make-hash-table :test #'equal))
          (ghostel-agents-status-priority '(blocked error working done idle))
          (ghostel-agents-environment nil)
@@ -72,7 +76,8 @@ Buffers BODY leaves behind are killed."
          (progn ,@body)
        (dolist (buffer (buffer-list))
          (unless (memq buffer before)
-           (kill-buffer buffer))))))
+           (kill-buffer buffer)))
+       (delete-directory ghostel-agents-cli-directory t))))
 
 (defun ghostel-agents-test--rows ()
   "Return the dashboard's rows top to bottom, each (ID . COLUMNS)."
@@ -144,10 +149,13 @@ exec cat
   "Run BODY with the stand-ins for ssh and an agent in a new directory.
 `ghostel-agents-ssh-program' is the fake ssh and `ghostel-agents-alist'
 has the agent \"fake\", whose environment names the file
-`ghostel-agents-test--argument' reads; the directory is bound to `scripts'."
+`ghostel-agents-test--argument' reads; the directory is bound to `scripts'.
+The shell command for agents is written there too, not to the user's
+`ghostel-agents-cli-directory'."
   (declare (indent 0) (debug t))
   `(let* ((scripts (file-name-as-directory
                     (make-temp-file "ghostel-agents-test-" t)))
+          (ghostel-agents-cli-directory scripts)
           (ghostel-agents-ssh-program
            (ghostel-agents-test--write-script
             scripts "fake-ssh" ghostel-agents-test--fake-ssh))
@@ -837,8 +845,9 @@ ANSWERS is a list of strings, one for each question BODY asks."
                            load-path)
                  "--eval"
                  ,(prin1-to-string
-                   '(setq ghostel-shell "/bin/sh"
-                          ghostel-agents-shell-settle-time 0.3)))
+                   `(setq ghostel-shell "/bin/sh"
+                          ghostel-agents-shell-settle-time 0.3
+                          ghostel-agents-cli-directory ,scripts)))
                :noquery t))
              started)
         (unwind-protect
@@ -1426,7 +1435,6 @@ exec cat
     (ghostel-agents-test--with-scripts
       (let* ((ghostel-shell "/bin/sh")
              (ghostel-agents-shell-settle-time 0.3)
-             (ghostel-agents-cli-directory scripts)
              (server-name (format "ghostel-agents-test-%d" (emacs-pid)))
              (answer (expand-file-name "child" scripts))
              (ghostel-agents-alist
