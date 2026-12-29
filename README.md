@@ -223,6 +223,11 @@ the host column shows them as `ssh:devbox`, and `RET` switches to them.
 - **The attached frame has no colors or does not start**: the terminal sets
   `TERM=xterm-256color` (`ghostel-agents-attach-term`) because the other machine
   may lack ghostel's terminfo entry.  Set it to nil to use `ghostel-term`.
+- **The attached terminal closes at once**: the daemon opens the terminal of
+  the ssh session by name, and some ssh servers, Tailscale SSH for one, hand
+  out a terminal that root owns.  Attaching then runs emacsclient under
+  `script(1)` from util-linux, which makes a terminal the daemon may open, so
+  that program must be installed there.
 
 ### What goes over the wire
 
@@ -243,6 +248,11 @@ that machine:
 ```
 emacsclient -e '(ghostel-agents--dump-statuses)'
 ```
+
+Attaching runs `ssh -t HOST` with `emacsclient -t -e`, which selects the
+buffer whose name it gets as base64.  That command is the argument of a
+one-line `sh` script (`ghostel-agents--attach-script`) that only decides
+whether it needs a terminal of its own.
 
 ## Out of scope
 

@@ -200,6 +200,62 @@ has the agent \"fake\", whose environment names the file
     (should-not (string-match-p "[\\\\`$]" plain))
     (should (= 2 (cl-count ?' plain)))))
 
+(ert-deftest ghostel-agents-test-attach-command ()
+  "The attach command is ssh with a terminal and one line for the far shell."
+  (let* ((ghostel-agents-ssh-program "ssh")
+         (ghostel-agents-ssh-attach-args '("-t"))
+         (ghostel-agents-remote-emacsclient "emacsclient")
+         (ghostel-agents-remote-hosts nil)
+         (name "*fake: it's*")
+         (command (ghostel-agents--attach-command "box" name)))
+    (should (equal '("ssh" "-t" "box") (butlast command)))
+    ;; A shell splits the line into sh, -c, the script, a name for it
+    ;; and the emacsclient command, each as it was.
+    (should (equal (list "sh" "-c" ghostel-agents--attach-script
+                         "ghostel-agents"
+                         (ghostel-agents--emacsclient-command
+                          "box" 'ghostel-agents--remote-select
+                          (ghostel-agents--encode name) "-t"))
+                   (with-temp-buffer
+                     (call-process "/bin/sh" nil t nil "-c"
+                                   (concat "for word in " (car (last command))
+                                           "; do printf '%s\\0' \"$word\"; done"))
+                     (split-string (buffer-string) "\0" t))))))
+
+(ert-deftest ghostel-agents-test-attach-script ()
+  "The attach script takes a terminal of its own only when it must."
+  (let* ((directory (file-name-as-directory
+                     (make-temp-file "ghostel-agents-test-" t)))
+         (mine (expand-file-name "terminal" directory))
+         (run (lambda (tty)
+                ;; `tty' and `script' are stand-ins, found first on PATH.
+                (ghostel-agents-test--write-script
+                 directory "tty" (concat "#!/bin/sh\n" tty "\n"))
+                (with-temp-buffer
+                  (let ((process-environment
+                         (cons (concat "PATH=" directory path-separator
+                                       (getenv "PATH"))
+                               process-environment)))
+                    (call-process "/bin/sh" nil t nil "-c"
+                                  ghostel-agents--attach-script
+                                  "ghostel-agents" "printf %s ran"))
+                  (buffer-string)))))
+    (unwind-protect
+        (progn
+          (with-temp-file mine)
+          (ghostel-agents-test--write-script
+           directory "script" "#!/bin/sh\nprintf '<%s>' \"$@\"\n")
+          ;; No terminal: the command runs as it is.
+          (should (equal "ran" (funcall run "echo 'not a tty'; exit 1")))
+          ;; A terminal the user may open: likewise.
+          (should (equal "ran"
+                         (funcall run (concat "printf '%s\\n' "
+                                              (ghostel-agents--sh-quote mine)))))
+          ;; One the user may not open: under script(1), which makes another.
+          (should (equal "<-qfc><printf %s ran></dev/null>"
+                         (funcall run "echo /nonexistent/terminal"))))
+      (delete-directory directory t))))
+
 (ert-deftest ghostel-agents-test-check-host ()
   "A host that ssh would take for an option is refused."
   (should-error (ghostel-agents--check-host "-oProxyCommand=evil")

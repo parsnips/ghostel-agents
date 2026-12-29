@@ -1067,14 +1067,29 @@ And again when its buffer is killed."
   "Return the TRAMP name of DIRECTORY on HOST."
   (format "/%s:%s:%s" ghostel-agents-tramp-method host (or directory "~/")))
 
+(defconst ghostel-agents--attach-script
+  "t=$(tty) && ! { [ -r \"$t\" ] && [ -w \"$t\" ]; } \
+&& exec script -qfc \"$1\" /dev/null; eval \"$1\""
+  "Shell script that runs its first argument, a command, in a terminal.
+The daemon opens the terminal of an attaching emacsclient by name, so
+it must be one its user may open.  Some ssh servers, Tailscale SSH for
+one, hand out a terminal that root owns; then the command runs under
+script(1) of util-linux, which makes another.")
+
 (defun ghostel-agents--attach-command (host name)
-  "Return the ssh command, a list, that shows buffer NAME of HOST's daemon."
+  "Return the ssh command, a list, that shows buffer NAME of HOST's daemon.
+On HOST the emacsclient command runs through
+`ghostel-agents--attach-script'."
   (ghostel-agents--check-host host)
   `(,ghostel-agents-ssh-program
     ,@ghostel-agents-ssh-attach-args
     ,host
-    ,(ghostel-agents--emacsclient-command
-      host 'ghostel-agents--remote-select (ghostel-agents--encode name) "-t")))
+    ,(format "sh -c %s ghostel-agents %s"
+             (ghostel-agents--sh-quote ghostel-agents--attach-script)
+             (ghostel-agents--sh-quote
+              (ghostel-agents--emacsclient-command
+               host 'ghostel-agents--remote-select
+               (ghostel-agents--encode name) "-t")))))
 
 (defun ghostel-agents-attach (host name)
   "Show buffer NAME of the Emacs daemon on HOST in a terminal here.
