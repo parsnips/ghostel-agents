@@ -1,6 +1,6 @@
 ;;; ghostel-agents-test.el --- Tests for ghostel-agents -*- lexical-binding: t; -*-
 
-;; SPDX-License-Identifier: GPL-3.0-or-later
+;; SPDX-License-Identifier: MIT
 
 ;;; Commentary:
 
