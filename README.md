@@ -266,4 +266,4 @@ connection to this machine, so nothing leaves it.
 
 ## License
 
-GPL-3.0-or-later, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
